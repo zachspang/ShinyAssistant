@@ -4,6 +4,7 @@
 #include <mutex>
 #include <atomic>
 #include <thread>
+#include <map>
 
 class VideoStream
 {
@@ -16,7 +17,9 @@ public:
     void SwitchCamera(int deviceIndex); // Stops current capture, starts a new one on deviceIndex
     int GetWebcamCount(); // Counts number of webcams user has connected. Returns a default value of 2 with debugger attached
     wxImage GetWxImageFromFrame(); // Convert frame to wxImage
-    bool CheckShiny(const std::atomic<bool>& keepRunning); // Compares the current detection to the last, if it is very different assume it is a shiny
+    // Compares the current detection to the last detection made by the same check (checkId), if it is very different assume it is a shiny.
+    // Each checkId keeps its own baseline so a macro can check several different pokemon per loop (ex. HGSS starters)
+    bool CheckShiny(const std::atomic<bool>& keepRunning, size_t checkId = 0);
     bool CheckChange(); // If change detection loop is running this returns true if a change has been detected, otherwise it starts the change detection
     bool IsCheckingChange() const { return m_checkingChange; }
     void StopCheckingChange();
@@ -31,7 +34,14 @@ private:
 
     cv::Mat m_frame;
     std::mutex m_frameMutex;
-    cv::Mat m_prevDetectionFrame;
+
+    // Per shiny check state, keyed by checkId (the CheckForShiny action's index in the macro)
+    struct ShinyCheckState {
+        cv::Mat prevDetectionFrame;
+        double avgSimilarity = 1;
+        int totalShinyChecks = 0;
+    };
+    std::map<size_t, ShinyCheckState> m_shinyChecks;
     cv::Rect m_textBoxRect;
     double CalcSimilarity(const cv::Mat& img1, const cv::Mat& img2);
     double CalcChange(const cv::Mat& img1, const cv::Mat& img2);
@@ -39,7 +49,4 @@ private:
     cv::Mat m_prevFrame;
     std::atomic<bool> m_checkingChange{false};
     std::atomic<bool> m_changeDetected{false};
-
-    double m_avgSimilarity = 1;
-    int m_totalShinyChecks = 0;
 };

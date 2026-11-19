@@ -115,7 +115,7 @@ bool Macro::Play(const std::atomic<bool>& keepRunning, VirtualController* &contr
                 if (elapsed >= targetDelayMs) break;
             }
         } else if (action.type == ActionType::CheckForShiny) {
-            if (videoStream && videoStream->CheckShiny(keepRunning)) {
+            if (videoStream && videoStream->CheckShiny(keepRunning, i)) {
                 OnShinyDetected(videoStream->GetWxImageFromFrame());
                 controller->Reset();
                 return true;

@@ -225,7 +225,7 @@ double VideoStream::CalcChange(const cv::Mat& img1, const cv::Mat& img2) {
     return std::min(colorScore, textureScore);
 }
 
-bool VideoStream::CheckShiny(const std::atomic<bool>& keepRunning) {
+bool VideoStream::CheckShiny(const std::atomic<bool>& keepRunning, size_t checkId) {
     cv::Mat croppedFrame;
     {
         std::lock_guard<std::mutex> lock(m_frameMutex);
@@ -234,9 +234,11 @@ bool VideoStream::CheckShiny(const std::atomic<bool>& keepRunning) {
         croppedFrame = m_frame(m_textBoxRect).clone();
     }
 
-    if (m_prevDetectionFrame.empty() || m_prevDetectionFrame.size() != croppedFrame.size()) {
-        m_prevDetectionFrame = croppedFrame;
-        Log("First shiny check assuming this is not shiny, if it is shiny you have 10 seconds to stop the macro");
+    ShinyCheckState& state = m_shinyChecks[checkId];
+
+    if (state.prevDetectionFrame.empty() || state.prevDetectionFrame.size() != croppedFrame.size()) {
+        state.prevDetectionFrame = croppedFrame;
+        Log(wxString::Format("First shiny check for action %zu assuming this is not shiny, if it is shiny you have 10 seconds to stop the macro", checkId + 1));
 
         //Sleep in small chunks to respond to the thread joining
         for (int i = 0; i < 10000; i += 50) {
@@ -246,19 +248,19 @@ bool VideoStream::CheckShiny(const std::atomic<bool>& keepRunning) {
         return false;
     }
 
-    double similarity = CalcSimilarity(m_prevDetectionFrame, croppedFrame);
-    Log(wxString::Format("Similarity Score: %.2f", similarity));
+    double similarity = CalcSimilarity(state.prevDetectionFrame, croppedFrame);
+    Log(wxString::Format("Similarity Score (action %zu): %.2f", checkId + 1, similarity));
 
     if (similarity < 0.9){
-        Log(wxString::Format("Average Score: %.2f", m_avgSimilarity));
+        Log(wxString::Format("Average Score (action %zu): %.2f", checkId + 1, state.avgSimilarity));
         Log("!!! SHINY DETECTED !!!");
         return true;
     }
-    
-    m_totalShinyChecks += 1;
-    m_avgSimilarity = m_avgSimilarity + ((similarity - m_avgSimilarity) / m_totalShinyChecks);
 
-    m_prevDetectionFrame = croppedFrame;
+    state.totalShinyChecks += 1;
+    state.avgSimilarity = state.avgSimilarity + ((similarity - state.avgSimilarity) / state.totalShinyChecks);
+
+    state.prevDetectionFrame = croppedFrame;
     //cv::imshow("OpenCV debug view", croppedFrame);
     return false;
 }
@@ -293,7 +295,7 @@ void VideoStream::StopCheckingChange() {
 }
 
 void VideoStream::ResetDetectionFrame() {
-    m_prevDetectionFrame.release();
+    m_shinyChecks.clear();
 }
 
 void VideoStream::StopCapture() {
