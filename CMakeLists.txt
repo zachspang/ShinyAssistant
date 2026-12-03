@@ -9,16 +9,16 @@ set(CMAKE_RC_COMPILER_INIT windres)
 set(CMAKE_RC_COMPILE_OBJECT
     "<CMAKE_RC_COMPILER> <FLAGS> -O coff -o <OBJECT> <SOURCE>")
 
-# --- wxWidgets (custom slim build from source — webrequest/curl disabled, sockets kept) ---
-set(wxWidgets_DIR "C:/wx-slim/install/lib/cmake/wxWidgets-3.2" CACHE PATH "" FORCE)
+# --- wxWidgets (custom static build from source — webrequest/curl disabled, sockets kept) ---
+set(wxWidgets_DIR "C:/wx-static/install/lib/cmake/wxWidgets-3.2" CACHE PATH "" FORCE)
 find_package(wxWidgets CONFIG REQUIRED COMPONENTS core base net)
 
-# --- OpenCV (slim custom build — core/imgproc/videoio only) ---
-set(OpenCV_DIR "C:/opencv-slim/install/x64/mingw/lib")
+# --- OpenCV (custom static build — core/imgproc/videoio/imgcodecs only) ---
+set(OpenCV_DIR "C:/opencv-static/install/x64/mingw/staticlib")
 find_package(OpenCV REQUIRED COMPONENTS core imgproc videoio)
 
-# --- CURL (statically linked, Schannel TLS, custom slim build from source) ---
-set(CURL_DIR "C:/curl-static/install/lib/cmake/CURL" CACHE PATH "" FORCE)
+# --- CURL (statically linked, Schannel TLS, no libpsl, custom build from source) ---
+set(CURL_DIR "C:/curl-static-nopsl/install/lib/cmake/CURL" CACHE PATH "" FORCE)
 find_package(CURL REQUIRED)
 
 # --- nlohmann JSON (shared MSYS2 install) --
@@ -70,11 +70,10 @@ target_link_libraries(ShinyAssistant PRIVATE
 )
 
 if(CMAKE_BUILD_TYPE STREQUAL "Release")
+    # Fully static so the exe ships without any DLLs (only Windows system DLLs are used)
     target_link_options(ShinyAssistant PRIVATE
         -s
-        -static-libgcc
-        -static-libstdc++
-        -Wl,-Bstatic -lwinpthread -Wl,-Bdynamic
+        -static
     )
 endif()
 
