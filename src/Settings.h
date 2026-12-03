@@ -13,6 +13,7 @@ struct MacroSettings {
 struct Settings {
     wxString webhookUrl;
     wxString userID;
+    bool sendDebugInfo = false;
     int selectedMacroIndex = -1;
     int selectedWebcamIndex = 0;
 

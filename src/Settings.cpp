@@ -17,6 +17,7 @@ bool Settings::LoadFromFile(const wxString& path) {
 
     webhookUrl = wxString::FromUTF8(j.value("webhookUrl", ""));
     userID = wxString::FromUTF8(j.value("userID", ""));
+    sendDebugInfo = j.value("sendDebugInfo", false);
     selectedMacroIndex = j.value("selectedMacroIndex", -1);
     selectedWebcamIndex = j.value("selectedWebcamIndex", 0);
 
@@ -43,6 +44,7 @@ bool Settings::SaveToFile(const wxString& path) const {
     nlohmann::json j;
     j["webhookUrl"] = webhookUrl.ToStdString();
     j["userID"] = userID.ToStdString();
+    j["sendDebugInfo"] = sendDebugInfo;
     j["selectedMacroIndex"] = selectedMacroIndex;
     j["selectedWebcamIndex"] = selectedWebcamIndex;
 

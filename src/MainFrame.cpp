@@ -141,8 +141,14 @@ MainFrame::MainFrame(const wxString& title): wxFrame(nullptr, wxID_ANY, title){
     webhookUserRow->Add(webhookUserLabel, wxSizerFlags().CenterVertical());
     webhookUserRow->Add(m_webhookUsernameCtrl, wxSizerFlags().CenterVertical());
 
+    //Also sends the two compared detection boxes and their scores, for debugging false positives
+    m_sendDebugInfoCheckBox = new wxCheckBox(rightPanel, wxID_ANY, "Send debug info?");
+    m_sendDebugInfoCheckBox->SetValue(m_settings.sendDebugInfo);
+    m_sendDebugInfoCheckBox->Bind(wxEVT_CHECKBOX, [this](wxCommandEvent&) { SaveSettings(); });
+
     webhookSizer->Add(webhookUrlRow, wxSizerFlags().Border(wxALL, 5));
     webhookSizer->Add(webhookUserRow, wxSizerFlags().Border(wxALL, 5));
+    webhookSizer->Add(m_sendDebugInfoCheckBox, wxSizerFlags().Border(wxALL, 5));
 
     //Macros are all stored in a single file, loaded once here and shared with the editor
     m_macroFilePath = exeDir + wxFILE_SEP_PATH + "macros.json";
@@ -296,6 +302,7 @@ void MainFrame::LoadMacroSettings(int macroIndex) {
 void MainFrame::SaveSettings() {
     m_settings.webhookUrl = m_webhookUrlCtrl->GetValue();
     m_settings.userID = m_webhookUsernameCtrl->GetValue();
+    m_settings.sendDebugInfo = m_sendDebugInfoCheckBox->GetValue();
     m_settings.selectedMacroIndex = m_macroChoice->GetSelection();
     m_settings.selectedWebcamIndex = m_webcamChoice->GetSelection();
 
@@ -334,10 +341,14 @@ void MainFrame::StartMacroThread() {
 
     wxString webhookUrl = m_webhookUrlCtrl->GetValue();
     wxString pingName = m_webhookUsernameCtrl->GetValue();
+    bool sendDebugInfo = m_sendDebugInfoCheckBox->GetValue();
     //Lambda wrapper for discord webhook alert
-    auto OnShinyDetectedWrapper = [webhookUrl, pingName](const wxImage& frame) {
+    auto OnShinyDetectedWrapper = [this, webhookUrl, pingName, sendDebugInfo](const wxImage& frame) {
         // Blocking HTTP call is ok, the macro thread is stopping right after this anyway
         WebhookNotifier::SendShinyAlert(frame, webhookUrl, pingName);
+        if (sendDebugInfo) {
+            WebhookNotifier::SendDebugInfo(m_videoStream->GetShinyDebugInfo(), webhookUrl);
+        }
     };
 
     //Reset the previous detection frame so the first detection on this run is considered the baseline

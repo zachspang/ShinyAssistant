@@ -97,6 +97,7 @@ private:
     //Entries for discord webhook settings
     wxTextCtrl* m_webhookUrlCtrl = nullptr;
     wxTextCtrl* m_webhookUsernameCtrl = nullptr;
+    wxCheckBox* m_sendDebugInfoCheckBox = nullptr;
 
     //Choice widget used to select webcam, kept as a member so its selection can be read/set for settings persistence
     wxChoice* m_webcamChoice = nullptr;

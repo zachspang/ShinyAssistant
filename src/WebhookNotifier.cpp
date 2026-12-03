@@ -5,27 +5,34 @@
 #include <nlohmann/json.hpp>
 
 bool WebhookNotifier::SendShinyAlert(const wxImage& frame, const wxString& webhookUrl, const wxString& pingName) {
-    if (webhookUrl.IsEmpty()) {
-        Log("Webhook URL not set, skipping shiny alert");
-        return false;
-    }
     if (!frame.IsOk()) {
         Log("Cannot send shiny alert: invalid frame");
         return false;
     }
-
-    //Encode the frame as PNG
-    wxMemoryOutputStream pngStream;
-    frame.SaveFile(pngStream, wxBITMAP_TYPE_PNG);
-    wxStreamBuffer* buf = pngStream.GetOutputStreamBuffer();
 
     //Format payload content
     wxString content = pingName.IsEmpty()
     ? wxString("Shiny detected!")
     : wxString::Format("<@%s> Shiny detected!", pingName);
 
+    return PostToWebhook(webhookUrl, content, {{"shiny.png", frame}});
+}
+
+bool WebhookNotifier::SendDebugInfo(const ShinyDebugInfo& info, const wxString& webhookUrl) {
+    wxString content = wxString::Format("Debug info\nSimilarity between the two images: %.3f\nAverage similarity: %.3f",
+        info.similarity, info.avgSimilarity);
+
+    return PostToWebhook(webhookUrl, content, {{"previous_check.png", info.previousCheck}, {"current_check.png", info.currentCheck}});
+}
+
+bool WebhookNotifier::PostToWebhook(const wxString& webhookUrl, const wxString& content, const std::vector<std::pair<wxString, wxImage>>& images) {
+    if (webhookUrl.IsEmpty()) {
+        Log("Webhook URL not set, skipping shiny alert");
+        return false;
+    }
+
     nlohmann::json payload;
-    payload["content"] = content.ToUTF8().data(); 
+    payload["content"] = content.ToUTF8().data();
 
     wxString jsonPayload = wxString::FromUTF8(payload.dump());
 
@@ -43,11 +50,23 @@ bool WebhookNotifier::SendShinyAlert(const wxImage& frame, const wxString& webho
     wxScopedCharBuffer jsonUtf8 = jsonPayload.ToUTF8();
     curl_mime_data(jsonPart, jsonUtf8.data(), jsonUtf8.length());
 
-    curl_mimepart* filePart = curl_mime_addpart(mime);
-    curl_mime_name(filePart, "file");
-    curl_mime_filename(filePart, "shiny.png");
-    curl_mime_type(filePart, "image/png");
-    curl_mime_data(filePart, (const char*)buf->GetBufferStart(), buf->GetBufferSize());
+    //Attach each image as a PNG, curl_mime_data copies the data
+    int fileCount = 0;
+    for (const auto& [fileName, image] : images) {
+        if (!image.IsOk()) {
+            Log(wxString::Format("Skipping invalid image %s in webhook message", fileName));
+            continue;
+        }
+        wxMemoryOutputStream pngStream;
+        image.SaveFile(pngStream, wxBITMAP_TYPE_PNG);
+        wxStreamBuffer* buf = pngStream.GetOutputStreamBuffer();
+
+        curl_mimepart* filePart = curl_mime_addpart(mime);
+        curl_mime_name(filePart, wxString::Format("files[%d]", fileCount++).ToUTF8().data());
+        curl_mime_filename(filePart, fileName.ToUTF8().data());
+        curl_mime_type(filePart, "image/png");
+        curl_mime_data(filePart, (const char*)buf->GetBufferStart(), buf->GetBufferSize());
+    }
 
     wxScopedCharBuffer urlUtf8 = webhookUrl.ToUTF8();
     curl_easy_setopt(curl, CURLOPT_URL, urlUtf8.data());
