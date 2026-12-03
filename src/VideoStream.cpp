@@ -1,6 +1,8 @@
 #include "VideoStream.h"
 #include "Logging.h"
 #include <opencv2/opencv.hpp>
+#include <algorithm>
+#include <cfloat>
 #include <iostream>
 #include <thread>
 #include <wx/string.h>
@@ -77,15 +79,23 @@ void VideoStream::StartCapture(int deviceIndex) {
             // }
             // cv::putText(tempFrame, cv::format("FPS: %.1f", currentFps), cv::Point(10, 50), cv::FONT_HERSHEY_SIMPLEX, 1, cv::Scalar(0, 255, 0), 3);
 
-            //Draw detection rectangle
             cv::Rect rect(m_rectX, m_rectY, m_rectW, m_rectH);
             rect = rect & cv::Rect(0, 0, tempFrame.cols, tempFrame.rows);
+
+            // Keep a clean copy of the detection box before the rectangle is drawn over it,
+            // otherwise the green border becomes part of what shiny detection compares
+            cv::Mat detectionCrop;
+            if (rect.width > 0 && rect.height > 0) {
+                detectionCrop = tempFrame(rect).clone();
+            }
+
+            //Draw detection rectangle
             cv::rectangle(tempFrame, rect, cv::Scalar(0,255,0), 4);
 
             {
                 std::lock_guard<std::mutex> lock(m_frameMutex);
                 m_frame = tempFrame;
-                m_textBoxRect = rect;
+                m_detectionCrop = detectionCrop;
             }
 
             // Comparing frame to the previous frame to see if a big change happened
@@ -119,6 +129,23 @@ void VideoStream::StartCapture(int deviceIndex) {
     });
 }
 
+static wxImage ToWxImage(const cv::Mat& bgrImage) {
+    if (bgrImage.empty()) {
+        return wxImage();
+    }
+
+    cv::Mat rgbFrame;
+    cv::cvtColor(bgrImage, rgbFrame, cv::COLOR_BGR2RGB);
+    unsigned char* wxData = (unsigned char*)malloc(rgbFrame.rows * rgbFrame.cols * 3);
+    if (!wxData) {
+        return wxImage();
+    }
+
+    std::memcpy(wxData, rgbFrame.data, rgbFrame.rows * rgbFrame.cols * 3);
+
+    return wxImage(rgbFrame.cols, rgbFrame.rows, wxData, false);
+}
+
 wxImage VideoStream::GetWxImageFromFrame(){
     cv::Mat frameCopy;
     {
@@ -128,69 +155,125 @@ wxImage VideoStream::GetWxImageFromFrame(){
         }
         m_frame.copyTo(frameCopy);
     }
-    
-    cv::Mat rgbFrame;
-    cv::cvtColor(frameCopy, rgbFrame, cv::COLOR_BGR2RGB);
-    unsigned char* wxData = (unsigned char*)malloc(rgbFrame.rows * rgbFrame.cols * 3);
-    if (!wxData) {
-        return wxImage();
-    }
+    return ToWxImage(frameCopy);
+}
 
-    std::memcpy(wxData, rgbFrame.data, rgbFrame.rows * rgbFrame.cols * 3);
+ShinyDebugInfo VideoStream::GetShinyDebugInfo() {
+    return {ToWxImage(m_shinyPrevCrop), ToWxImage(m_shinyCurCrop), m_shinySimilarity, m_shinyAvgSimilarity};
+}
 
-    return wxImage(rgbFrame.cols, rgbFrame.rows, wxData, false);
-};
-
-// Finds the shift between images, realign them then compare them
+// Compares the previous detection box (img1) to the current one (img2), below 0.9 means shiny.
+// Structure score catches text changes, color score catches sprite palette swaps.
 double VideoStream::CalcSimilarity(const cv::Mat& img1, const cv::Mat& img2) {
-    cv::Mat gray1, gray2;
-    cv::cvtColor(img1, gray1, cv::COLOR_BGR2GRAY);
-    cvtColor(img2, gray2, cv::COLOR_BGR2GRAY);
+    constexpr int kMaxSearchPx = 4;       // alignment search range
+    constexpr double kBlurSigma = 1.2;    // reduces webcam noise
+    constexpr double kDetailSigma = 5.0;  // structure only compares detail finer than this, in px
+    constexpr double kFlatStd = 8.0;      // below this a box has no detail
+    constexpr double kTexturedStd = 20.0; // above this a box has detail
+    constexpr double kFlatMeanDiff = 80.0;// brightness change that counts between two blank boxes
+    constexpr double kChromaDiff = 15.0;  // Lab color distance that counts as a changed pixel
+    constexpr double kMaxChromaShift = 20.0;   // largest white balance drift to ignore, in Lab units
+    constexpr double kShinyChangedFrac = 0.05; // fraction of changed pixels that means shiny
 
-    cv::Mat f1, f2;
-    gray1.convertTo(f1, CV_32F);
-    gray2.convertTo(f2, CV_32F);
+    // Structure
+    cv::Mat prevBlurred, curBlurred;
+    cv::GaussianBlur(img1, prevBlurred, {0, 0}, kBlurSigma);
+    cv::GaussianBlur(img2, curBlurred, {0, 0}, kBlurSigma);
+    prevBlurred.convertTo(prevBlurred, CV_32FC3);
+    curBlurred.convertTo(curBlurred, CV_32FC3);
 
-    // Hanning window improves phase correlation accuracy
-    cv::Mat hann;
-    cv::createHanningWindow(hann, f1.size(), CV_32F);
+    // Remove the coarse layout, otherwise different lines of text look alike once blurred
+    cv::Mat prevDetail, curDetail;
+    cv::GaussianBlur(prevBlurred, prevDetail, {0, 0}, kDetailSigma);
+    cv::GaussianBlur(curBlurred, curDetail, {0, 0}, kDetailSigma);
+    cv::subtract(prevBlurred, prevDetail, prevDetail);
+    cv::subtract(curBlurred, curDetail, curDetail);
 
-    cv::Point2d shift = cv::phaseCorrelate(f1, f2, hann);
-
-    cv::Mat translation = (cv::Mat_<double>(2, 3) << 1, 0, shift.x, 0, 1, shift.y);
-
-    // Warp the color image instead of gray so we dont lose color info before comparing
-    cv::Mat alignedColor;
-    cv::warpAffine(img2, alignedColor, translation, img2.size());
-
-    // Compare each color channel separately
-    std::vector<cv::Mat> ch1, ch2;
-    cv::split(img1, ch1);
-    cv::split(alignedColor, ch2);
-
-    double structScore = 0.0;
+    // Find the best alignment within +-search px
+    int search = std::min(kMaxSearchPx, (std::min(curBlurred.cols, curBlurred.rows) - 1) / 4);
+    cv::Rect inner(search, search, curBlurred.cols - 2 * search, curBlurred.rows - 2 * search);
+    std::vector<cv::Mat> prevChannels, curChannels;
+    cv::split(prevDetail, prevChannels);
+    cv::split(curDetail(inner), curChannels);
+    cv::Mat corrMap, channelMap;
     for (int i = 0; i < 3; i++) {
-        cv::Mat f1c, f2c, result;
-        ch1[i].convertTo(f1c, CV_32F);
-        ch2[i].convertTo(f2c, CV_32F);
-        cv::matchTemplate(f1c, f2c, result, cv::TM_CCOEFF_NORMED);
-        double minVal, maxVal;
-        cv::minMaxLoc(result, &minVal, &maxVal);
-        structScore += std::max(0.0, std::min(1.0, (maxVal + 1.0) / 2.0)); // TM_CCOEFF_NORMED range is [-1,1]
+        cv::matchTemplate(prevChannels[i], curChannels[i], channelMap, cv::TM_CCOEFF_NORMED);
+        corrMap = i ? corrMap + channelMap : channelMap.clone();
     }
-    structScore /= 3.0;
+    double corr;
+    cv::Point best;
+    cv::minMaxLoc(corrMap / 3.0, nullptr, &corr, nullptr, &best);
+    cv::Rect prevMatchedRect(best, inner.size());
 
-    // Direct pixel-wise color diff penalty
-    cv::Mat diff;
-    cv::absdiff(img1, alignedColor, diff);
-    cv::Scalar meanDiff = cv::mean(diff); // per-channel mean abs diff, 0-255
-    double avgColorDiff = (meanDiff[0] + meanDiff[1] + meanDiff[2]) / 3.0;
-    double colorScore = 1.0 - (avgColorDiff / 255.0);
+    // Correlation is meaningless on blank boxes
+    cv::Mat prevGray, curGray;
+    cv::cvtColor(prevBlurred(prevMatchedRect), prevGray, cv::COLOR_BGR2GRAY);
+    cv::cvtColor(curBlurred(inner), curGray, cv::COLOR_BGR2GRAY);
+    cv::Scalar mean1, std1, mean2, std2;
+    cv::meanStdDev(prevGray, mean1, std1);
+    cv::meanStdDev(curGray, mean2, std2);
+    double stdMax = std::max(std1[0], std2[0]), stdMin = std::min(std1[0], std2[0]);
 
-    // Take the min so a big color change can't be masked by good structural alignment elsewhere in the image
-    double finalScore = std::min(structScore, colorScore);
+    double structScore;
+    if (stdMax < kFlatStd) {
+        structScore = std::abs(mean1[0] - mean2[0]) > kFlatMeanDiff ? 0.0 : 1.0; // both blank
+    } else if (stdMin < kFlatStd && stdMax >= kTexturedStd) {
+        structScore = 0.5; // detail appeared or disappeared
+    } else {
+        structScore = (corr + 1.0) / 2.0; // TM_CCOEFF_NORMED range is [-1,1]
+    }
 
-    return std::max(0.0, std::min(1.0, finalScore));
+    // Color
+    // Count the pixels whose color changed, ignoring small global saturation and white balance drift
+    auto chroma = [](const cv::Mat& img) {
+        cv::Mat lab, ab(img.size(), CV_32FC2);
+        cv::cvtColor(img / 255.0, lab, cv::COLOR_BGR2Lab);
+        cv::mixChannels(lab, ab, {1, 0, 2, 1}); // keep a and b, drop lightness
+        return ab;
+    };
+    cv::Mat prevChroma = chroma(prevBlurred), curChroma = chroma(curBlurred(inner));
+    cv::Mat prevMatched = prevChroma(prevMatchedRect);
+
+    // Fit cur = gain * prev + shift, gain covers saturation drift and shift covers white balance drift
+    cv::Mat prevCentered, curCentered;
+    cv::subtract(prevMatched, cv::mean(prevMatched), prevCentered);
+    cv::subtract(curChroma, cv::mean(curChroma), curCentered);
+    double variance = prevCentered.dot(prevCentered);
+    double gain = variance > 0 ? std::clamp(prevCentered.dot(curCentered) / variance, 0.75, 1.33) : 1.0;
+
+    // Median shift so a shiny's changed pixels don't pull it
+    std::vector<cv::Mat> shiftChannels;
+    cv::split(curChroma - gain * prevMatched, shiftChannels);
+    cv::Vec2f shift;
+    for (int i = 0; i < 2; i++) {
+        std::vector<float> values(shiftChannels[i].begin<float>(), shiftChannels[i].end<float>());
+        std::nth_element(values.begin(), values.begin() + values.size() / 2, values.end());
+        shift[i] = values[values.size() / 2];
+    }
+    double shiftLength = cv::norm(shift);
+    if (shiftLength > kMaxChromaShift) shift *= (float)(kMaxChromaShift / shiftLength);
+
+    // Each pixel can match any of its 3x3 neighbors in prev, this absorbs subpixel shifts
+    cv::Mat predicted;
+    cv::copyMakeBorder(gain * prevChroma, predicted, 1, 1, 1, 1, cv::BORDER_REPLICATE);
+    cv::add(predicted, cv::Scalar(shift[0], shift[1]), predicted);
+    cv::Mat closest(curChroma.size(), CV_32F, cv::Scalar(FLT_MAX));
+    for (int offsetY = 0; offsetY <= 2; offsetY++) {
+        for (int offsetX = 0; offsetX <= 2; offsetX++) {
+            std::vector<cv::Mat> diff;
+            cv::split(curChroma - predicted(prevMatchedRect + cv::Point(offsetX, offsetY)), diff);
+            cv::Mat distance;
+            cv::magnitude(diff[0], diff[1], distance);
+            closest = cv::min(closest, distance);
+        }
+    }
+    cv::Mat changed = closest > kChromaDiff;
+    // A shiny changes whole regions, drop isolated changed pixels from noise and edges
+    cv::erode(changed, changed, cv::getStructuringElement(cv::MORPH_CROSS, {3, 3}));
+    double changedFrac = (double)cv::countNonZero(changed) / changed.total();
+    double colorScore = 1.0 - changedFrac * (0.1 / kShinyChangedFrac); // kShinyChangedFrac maps to 0.9
+
+    return std::clamp(std::min(structScore, colorScore), 0.0, 1.0);
 }
 
 // A lightweight change detector compared to CalcSimilarity
@@ -229,9 +312,9 @@ bool VideoStream::CheckShiny(const std::atomic<bool>& keepRunning, size_t checkI
     cv::Mat croppedFrame;
     {
         std::lock_guard<std::mutex> lock(m_frameMutex);
-        if (m_frame.empty() || m_textBoxRect.width <= 0 || m_textBoxRect.height <= 0)
+        if (m_detectionCrop.empty())
             return false;
-        croppedFrame = m_frame(m_textBoxRect).clone();
+        croppedFrame = m_detectionCrop.clone();
     }
 
     ShinyCheckState& state = m_shinyChecks[checkId];
@@ -254,6 +337,10 @@ bool VideoStream::CheckShiny(const std::atomic<bool>& keepRunning, size_t checkI
     if (similarity < 0.9){
         Log(wxString::Format("Average Score (action %zu): %.2f", checkId + 1, state.avgSimilarity));
         Log("!!! SHINY DETECTED !!!");
+        m_shinyPrevCrop = state.prevDetectionFrame;
+        m_shinyCurCrop = croppedFrame;
+        m_shinySimilarity = similarity;
+        m_shinyAvgSimilarity = state.avgSimilarity;
         return true;
     }
 
@@ -312,6 +399,7 @@ void VideoStream::SwitchCamera(int deviceIndex) {
         std::lock_guard<std::mutex> lock(m_frameMutex);
         m_frame = cv::Mat();
         m_prevFrame = cv::Mat();
+        m_detectionCrop = cv::Mat();
     }
 
     StartCapture(deviceIndex);
