@@ -3,6 +3,7 @@
 #include <wx/mstream.h>
 #include <curl/curl.h>
 #include <nlohmann/json.hpp>
+#include <string>
 
 bool WebhookNotifier::SendShinyAlert(const wxImage& frame, const wxString& webhookUrl, const wxString& pingName) {
     if (!frame.IsOk()) {
@@ -73,6 +74,14 @@ bool WebhookNotifier::PostToWebhook(const wxString& webhookUrl, const wxString& 
     curl_easy_setopt(curl, CURLOPT_MIMEPOST, mime);
     curl_easy_setopt(curl, CURLOPT_TIMEOUT, 15L);
 
+    // Keep Discord's reply in memory, by default curl writes it to stdout which doesn't exist in a GUI app
+    std::string response;
+    curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, +[](char* data, size_t size, size_t count, void* userData) {
+        static_cast<std::string*>(userData)->append(data, size * count);
+        return size * count;
+    });
+    curl_easy_setopt(curl, CURLOPT_WRITEDATA, &response);
+
     CURLcode res = curl_easy_perform(curl);
     bool success = false;
 
@@ -81,6 +90,9 @@ bool WebhookNotifier::PostToWebhook(const wxString& webhookUrl, const wxString& 
         curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &statusCode);
         success = (statusCode >= 200 && statusCode < 300);
         Log(wxString::Format("Discord webhook response: %ld", statusCode));
+        if (!success) {
+            Log(wxString::Format("Discord webhook error: %s", wxString::FromUTF8(response)));
+        }
     } else {
         Log(wxString::Format("Webhook send failed: %s", curl_easy_strerror(res)));
     }
@@ -88,5 +100,5 @@ bool WebhookNotifier::PostToWebhook(const wxString& webhookUrl, const wxString& 
     curl_mime_free(mime);
     curl_easy_cleanup(curl);
 
-    return true;
+    return success;
 }
